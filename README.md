@@ -1,15 +1,18 @@
-# Nginx Reverse Proxy with HTTPS
+# Nginx Reverse Proxy with HTTPS and Load Balancing
 
-A Node.js (Express) app running in Docker and hidden behind an Nginx reverse proxy. Nginx is the only service exposed to the outside. It redirects HTTP to HTTPS, serves a static page, and forwards `/api/` requests to the app. The whole stack starts with one command.
+A Node.js (Express) app running in Docker behind an Nginx reverse proxy. Nginx is the only service exposed to the outside. It redirects HTTP to HTTPS, serves a static page, and shares `/api/` requests between three copies of the app. The whole stack starts with one command once the certificate is generated.
 
 ## Features
 
-- Reverse proxy: Nginx routes `/` to a static page and `/api/` to the Node.js app
-- HTTPS with a TLS certificate, and an automatic redirect from HTTP (port 80) to HTTPS (port 443)
-- The app is not published to the host. It is reachable only through Nginx
-- Forwarded headers (`Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`) so the app can see the real client
-- One-command setup with Docker Compose
-- A private key that never enters Git
+- Reverse proxy: Nginx serves a static page on `/` and forwards `/api/` to the Node.js app
+- HTTPS with a self-signed TLS certificate, and an automatic redirect from HTTP (80) to HTTPS (443)
+- Three app replicas, with requests shared between them by Nginx (round robin)
+- Health check on the app, and Nginx waits for the app to be healthy at startup
+- Restart policy (`unless-stopped`) on both services
+- The app runs as a non-root user (`node`)
+- The app is not published to the host
+- Forwarded headers (`Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`) pass client details to the app
+- The private key is excluded from Git
 
 ## Architecture
 
@@ -23,23 +26,24 @@ Browser
 |  Nginx (nginx:alpine)     |   serves /  (static page)
 |  TLS termination          |
 +---------------------------+
-   |  proxy_pass  /api/
-   v
-+---------------------------+
-|  Node.js app (port 3000)  |   internal Docker network only
-+---------------------------+
+   |  proxy_pass /api/  (round robin)
+   +-------------+-------------+
+   v             v             v
+ app-1         app-2         app-3      (port 3000, internal Docker network only)
 ```
 
 | Request | Handled by |
 |---|---|
 | `http://localhost/` | Nginx, 301 redirect to HTTPS |
 | `https://localhost/` | Nginx, static page |
-| `https://localhost/api/health` | Nginx, proxied to the app |
+| `https://localhost/api/health` | One of the app replicas |
+| `https://localhost/api/hello` | One of the app replicas |
+| `https://localhost/api/whoami` | One of the app replicas, which replies with its container hostname |
 | `http://localhost:3000` | Not reachable from the host |
 
 ## Tech stack
 
-Nginx, Node.js 20 (Express), Docker, Docker Compose, OpenSSL (self-signed TLS certificate)
+Nginx, Node.js 20 (Express), Docker, Docker Compose, OpenSSL
 
 ## Project structure
 
@@ -56,6 +60,8 @@ Nginx, Node.js 20 (Express), Docker, Docker Compose, OpenSSL (self-signed TLS ce
 │   ├── html/
 │   │   └── index.html
 │   └── certs/            (generated locally, not committed)
+├── images/
+│   └── round-robin.png
 ├── docker-compose.yml
 ├── .gitignore
 └── README.md
@@ -64,10 +70,10 @@ Nginx, Node.js 20 (Express), Docker, Docker Compose, OpenSSL (self-signed TLS ce
 ## Prerequisites
 
 - Docker Desktop (or Docker Engine with Compose v2), running
-- OpenSSL (included with Git for Windows, and available on most Linux and macOS systems)
-- Free ports 80 and 443 on your machine
+- OpenSSL (included with Git for Windows)
+- Free ports 80 and 443
 
-Tested with Docker 29.4.0, Docker Compose v5.1.1, `nginx:alpine` (Nginx 1.31) and `node:20-alpine`, on Windows with Docker Desktop running Linux containers.
+Tested with Docker 29.4.0 and Docker Compose v5.1.1 on Windows with Docker Desktop.
 
 ## Quick start
 
@@ -78,7 +84,7 @@ git clone https://github.com/cart-nlipp/nginx-reverse-proxy-https
 cd nginx-reverse-proxy-https
 ```
 
-2. Generate a self-signed certificate. It is not stored in Git, so each person generates their own. In Git Bash on Windows, keep the `MSYS_NO_PATHCONV=1` prefix, which stops the shell from rewriting `/CN=localhost` as a Windows path. On Linux and macOS it does no harm.
+2. Generate a self-signed certificate. In Git Bash on Windows, the `MSYS_NO_PATHCONV=1` prefix stops the shell from rewriting `/CN=localhost` as a path.
 
 ```bash
 mkdir nginx/certs
@@ -92,7 +98,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Both `app` and `nginx` should show `Up`.
+You should see three `app` containers marked `(healthy)` and one `nginx` container `Up`.
 
 4. Stop it when you are done:
 
@@ -103,65 +109,78 @@ docker compose down
 ## Test it
 
 ```bash
-# 1. HTTP is redirected to HTTPS
+# HTTP is redirected to HTTPS
 curl -i http://localhost/
 
-# 2. The API answers over HTTPS (-k accepts the self-signed certificate)
+# The API answers over HTTPS (-k accepts the self-signed certificate)
 curl -ik https://localhost/api/health
 
-# 3. The app is hidden: this should FAIL
+# The app is hidden: this should fail
 curl -i http://localhost:3000/api/health
 ```
 
-Expected results:
+## Load balancing
 
-1. `301 Moved Permanently` with `Location: https://localhost/`
-2. `200 OK`, a `Server: nginx` header, and `{"status":"ok"}`
-3. `Failed to connect to localhost port 3000`
+```bash
+for i in 1 2 3 4 5 6 7 8 9; do curl -sk https://localhost/api/whoami; echo; done
+```
 
-Without `-k`, curl refuses the connection with a certificate error (`SEC_E_UNTRUSTED_ROOT` on Windows). That is expected, because the certificate is signed by me and not by a trusted authority. In a browser, open `https://localhost`, choose **Advanced**, then **Proceed to localhost**.
+The replies rotate between the three containers:
+
+![Round robin result](images/round-robin.png)
+
+I also stopped one replica and sent six requests. All six were answered by the other two:
+
+```bash
+docker stop nginx-reverse-proxy-https-app-1
+for i in 1 2 3 4 5 6; do curl -sk https://localhost/api/whoami; echo; done
+docker start nginx-reverse-proxy-https-app-1
+```
 
 ## How it works
 
-- **`docker-compose.yml`** starts two services. The `app` service uses `expose`, which opens port 3000 only inside Docker's private network. The `nginx` service uses `ports`, which publishes 80 and 443 to the host. This difference is what hides the app.
-- **`nginx/nginx.conf`** has two `server` blocks. The first listens on port 80 and returns a `301` redirect to HTTPS. The second listens on 443 with `ssl`, serves static files from `/`, and uses `proxy_pass http://app:3000` for `/api/`. The name `app` resolves through Docker's internal DNS.
-- **`app/Dockerfile`** copies `package*.json` and runs `npm install` before copying the source code. Docker caches each step, so a code-only change skips the slow install.
-- **`.gitignore`** excludes `node_modules` and `nginx/certs/`, so the private key never reaches GitHub.
+- **`docker-compose.yml`** runs the `app` service with three replicas and one `nginx` service. `expose` keeps port 3000 inside Docker's network, while `ports` publishes 80 and 443 to the host.
+- **Health check:** every 10 seconds Docker calls `/api/health` inside each app container. After three failures in a row the container is marked unhealthy. This label alone does not restart it.
+- **`nginx/nginx.conf`** redirects port 80 to HTTPS. On 443 it serves static files from `/` and uses `proxy_pass http://app:3000` for `/api/`. Docker's internal DNS resolves `app` to the replicas. Nginx looks the name up at startup, so restart it after the containers are recreated or scaled.
+- **`app/Dockerfile`** copies `package*.json` and runs `npm ci` before copying the source, so Docker can cache the install step. It then switches to the `node` user.
+- **`.gitignore`** excludes `node_modules` and `nginx/certs/`.
 
 ## Troubleshooting
 
 ### 502 Bad Gateway (a failure I caused on purpose)
 
-I stopped the app with `docker compose stop app`. Nginx kept running and returned `502 Bad Gateway`. The Nginx logs showed the cause:
+When the project had a single app container, I stopped it with `docker compose stop app`. Nginx kept running and returned `502 Bad Gateway`:
 
 ```
 connect() failed (113: Host is unreachable) while connecting to upstream, upstream: "http://172.19.0.2:3000/api/health"
 ```
 
-Nginx was healthy but could not reach the app. `docker compose start app` fixed it, and Nginx did not need a restart. If it still returns 502 after the app is back, run `docker compose restart nginx`. Nginx resolves the app's address at startup, so a changed address needs a reload.
+`docker compose start app` fixed it. If a 502 remains after the app is back, run `docker compose restart nginx`.
 
 ### Other problems I ran into
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `failed to connect to the docker API ... dockerDesktopLinuxEngine` | Docker Desktop was not running. `docker --version` works even then | Start Docker Desktop, wait until it is ready, check with `docker info` |
-| `port is already allocated` or the app answers on port 3000 | A leftover container from `docker run -p 3000:3000` was still publishing the port | `docker ps`, then `docker stop <id>` and `docker rm <id>` |
-| `docker build` fails, then `pull access denied for myapp` | The Dockerfile was missing, so no image was built. The second error is only a side effect | Check with `ls -a app`, and read the first error, not the last |
-| Nginx exits at start | A typo in `nginx.conf` (a missing `;` or `}`) | `docker compose logs nginx` |
-| `nginx.conf` not found | The file was created inside `nginx/html` by mistake | Move it with `mv nginx/html/nginx.conf nginx/nginx.conf` |
+| `failed to connect to the docker API ... dockerDesktopLinuxEngine` | Docker Desktop was not running | Start Docker Desktop and check with `docker info` |
+| `port is already allocated`, or the app answers on port 3000 | A leftover container was still publishing the port | `docker ps`, then `docker stop <id>` and `docker rm <id>` |
+| `docker build` fails, then `pull access denied for myapp` | The Dockerfile was missing, so no image was built | Check with `ls -a app` and read the first error |
+| Nginx exits at start | A typo in `nginx.conf` | `docker compose logs nginx` |
+| `nginx.conf` not found | The file was created inside `nginx/html` by mistake | `mv nginx/html/nginx.conf nginx/nginx.conf` |
 
 ## What I learned
 
-- `docker --version` working does not mean Docker is running. The engine behind it has to be up, and `docker info` is the real check.
-- Read the response headers to see who answered. A reply with no `Server: nginx` header showed that something other than Nginx was answering on port 3000, and that led me to the leftover container.
-- `expose` and `ports` are different. `expose` keeps a service inside Docker's network, and `ports` publishes it to the host.
-- When something fails, read the first error. The final "pull access denied" message hid the real cause, a missing Dockerfile.
-- A 502 means the proxy is alive but its upstream is not. The Nginx error log names the exact address it could not reach.
-- Private keys belong in `.gitignore`, and the README documents how to generate them.
+- `docker --version` working does not mean the Docker engine is running.
+- Response headers help show who answered a request.
+- `expose` and `ports` are different.
+- Read the first error, not only the last.
+- A 502 means the proxy is alive but could not get a valid response from the app.
+- "Up" means a container is running. "Healthy" means it is passing its health check.
+- Private keys belong in `.gitignore`.
 
 ## Limitations and next steps
 
-- The certificate is self-signed, so browsers show a warning. A public deployment would use a trusted certificate, for example from Let's Encrypt.
-- The stack runs locally only and is not deployed to a server.
-- There are no automated tests or CI pipeline for this project yet.
-- Possible next steps: a custom local domain, Nginx rate limiting and security headers, and deployment to a cloud Linux server.
+- The certificate is self-signed, so browsers show a warning.
+- The stack runs locally only.
+- There is a single Nginx container, so it is a single point of failure.
+- There are no automated tests or CI pipeline yet.
+- Possible next steps: upgrade from Node.js 20 (past end of life), rate limiting, security headers, CI, and deployment to a cloud server.
